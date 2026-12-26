@@ -1,0 +1,209 @@
+name: Release installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-audit --no-fund
+      - run: npm run dist:win
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Check output name
+        shell: bash
+        run: ls -la dist && test -f dist/Orbital-Bounty-Setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: desktop/dist/Orbital-Bounty-Setup.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (.dmg)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-audit --no-fund
+      - run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Check output name
+        run: ls -la dist && test -f dist/Orbital-Bounty.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: desktop/dist/Orbital-Bounty.dmg
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (.apk)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Prepare release keystore
+        working-directory: ${{ github.workspace }}
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/orbital-bounty-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "Using release keystore from repository secrets."
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$KS"
+            echo "ANDROID_KEYSTORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$SECRET_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEYSTORE_SOURCE=repository secrets (dedicated release keystore)" >> "$GITHUB_ENV"
+          else
+            echo "Release keystore secrets not configured; generating a CI fallback keystore."
+            PW="$(openssl rand -hex 24)"
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias orbitalbounty \
+              -keyalg RSA -keysize 4096 -validity 10000 -storepass "$PW" -keypass "$PW" \
+              -dname "CN=Orbital Bounty, O=Orbital Bounty, C=ZA" >/dev/null 2>&1
+            echo "ANDROID_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=orbitalbounty" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
+            echo "KEYSTORE_SOURCE=CI fallback keystore (secrets not configured)" >> "$GITHUB_ENV"
+          fi
+          chmod 600 "$KS"
+          echo "ANDROID_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+          echo "keystore_source=$KEYSTORE_SOURCE" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed release APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Verify signature (v1/v2/v3) and permissions
+        id: verify
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" Orbital-Bounty.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose --print-certs --min-sdk-version 21 Orbital-Bounty.apk | tee apksigner.txt
+          "$BT/aapt" dump permissions Orbital-Bounty.apk | tee permissions.txt
+          "$BT/aapt" dump badging Orbital-Bounty.apk | head -5
+          FP=$(grep -m1 'SHA-256 digest' apksigner.txt | awk '{print $NF}' | tr 'a-f' 'A-F' | sed 's/\(..\)/\1:/g; s/:$//')
+          echo "cert_sha256=$FP" >> "$GITHUB_OUTPUT"
+          echo "Certificate SHA-256: $FP"
+          if grep -E "uses-permission" permissions.txt | grep -v "android.permission.INTERNET"; then
+            echo "Unexpected permission found"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: |
+            Orbital-Bounty.apk
+            apksigner.txt
+            permissions.txt
+          if-no-files-found: error
+
+    outputs:
+      cert_sha256: ${{ steps.verify.outputs.cert_sha256 }}
+      keystore_source: ${{ steps.keystore.outputs.keystore_source }}
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-macos, build-android]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Collect files and checksums
+        env:
+          CERT_SHA256: ${{ needs.build-android.outputs.cert_sha256 }}
+          KEYSTORE_SOURCE: ${{ needs.build-android.outputs.keystore_source }}
+        run: |
+          set -euo pipefail
+          ls -laR artifacts
+          mkdir -p release
+          cp artifacts/Orbital-Bounty-Setup.exe artifacts/Orbital-Bounty.dmg artifacts/Orbital-Bounty.apk release/
+          cd release
+          sha256sum Orbital-Bounty-Setup.exe Orbital-Bounty.dmg Orbital-Bounty.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v1.0.0"; fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          {
+            echo "## Orbital Bounty ${TAG}"
+            echo
+            echo "Official desktop and Android apps for [orbitalbounty.com](https://orbitalbounty.com)."
+            echo
+            echo "| Platform | Download |"
+            echo "| --- | --- |"
+            echo "| Windows 10/11 (64-bit) | [Orbital-Bounty-Setup.exe](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Orbital-Bounty-Setup.exe) |"
+            echo "| macOS (Intel and Apple Silicon) | [Orbital-Bounty.dmg](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Orbital-Bounty.dmg) |"
+            echo "| Android 7.0+ | [Orbital-Bounty.apk](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Orbital-Bounty.apk) |"
+            echo "| Checksums | [SHA256SUMS.txt](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/SHA256SUMS.txt) |"
+            echo
+            echo "### SHA-256 checksums"
+            echo '~~~'
+            cat release/SHA256SUMS.txt
+            echo '~~~'
+            echo
+            echo "### Android signing certificate"
+            echo "- APK signature schemes: v1 + v2 + v3"
+            echo "- Certificate SHA-256 fingerprint: \`${CERT_SHA256}\`"
+            echo "- Key source: ${KEYSTORE_SOURCE}"
+            echo "- Permissions requested: android.permission.INTERNET only"
+            echo
+            echo "### Note on security prompts"
+            echo "These builds are not yet code-signed with a paid Windows or Apple certificate, so Windows SmartScreen and macOS Gatekeeper may show an unknown-publisher prompt on first launch, and Android asks you to allow installs from your browser. Verify downloads against SHA256SUMS.txt."
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "Orbital Bounty $RELEASE_TAG" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" release/* --repo "$GITHUB_REPOSITORY" --title "Orbital Bounty $RELEASE_TAG" --notes-file release-notes.md
+          fi
