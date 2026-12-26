@@ -101,7 +101,7 @@ jobs:
             echo "ANDROID_KEYSTORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=$SECRET_KEY_ALIAS" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEYSTORE_SOURCE=repository secrets (dedicated release keystore)" >> "$GITHUB_ENV"
+            KEYSTORE_SOURCE="repository secrets (dedicated release keystore)"
           else
             echo "Release keystore secrets not configured; generating a CI fallback keystore."
             PW="$(openssl rand -hex 24)"
@@ -111,10 +111,11 @@ jobs:
             echo "ANDROID_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_ALIAS=orbitalbounty" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=$PW" >> "$GITHUB_ENV"
-            echo "KEYSTORE_SOURCE=CI fallback keystore (secrets not configured)" >> "$GITHUB_ENV"
+            KEYSTORE_SOURCE="CI fallback keystore (secrets not configured)"
           fi
           chmod 600 "$KS"
           echo "ANDROID_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+          echo "KEYSTORE_SOURCE=$KEYSTORE_SOURCE" >> "$GITHUB_ENV"
           echo "keystore_source=$KEYSTORE_SOURCE" >> "$GITHUB_OUTPUT"
 
       - name: Build signed release APK
